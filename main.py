@@ -1,27 +1,30 @@
-import logging
+
 import os
 import time
-from io import BytesIO
+import base64
+import asyncio
+import logging
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from huggingface_hub import InferenceClient
-from starlette.concurrency import run_in_threadpool
+from io import BytesIO
 
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nuh-ai-video")
 
-app = FastAPI(title="NUH AI Video Studio API", version="1.1.0")
+app = FastAPI(title="NUH AI Video Studio API", version="2.0.0")
 
 origins = [
     item.strip()
     for item in os.getenv("FRONTEND_ORIGIN", "*").split(",")
     if item.strip()
 ]
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins or ["*"],
@@ -30,19 +33,20 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-HF_TOKEN = os.getenv("HF_TOKEN")
-HF_PROVIDER = os.getenv("HF_PROVIDER", "fal-ai")
+AGNES_API_KEY = os.getenv("AGNES_API_KEY")
+AGNES_BASE_URL = os.getenv(
+    "AGNES_API_BASE",
+    "https://apihub.agnes-ai.com"
+).rstrip("/")
 
-# Distilled LTX model is recommended by Hugging Face as a fast text-to-video model.
-# You can override these in Render Environment Variables if needed.
-DEFAULT_MODEL = "Lightricks/LTX-Video-0.9.8-13B-distilled"
-TEXT_MODEL = os.getenv("TEXT_TO_VIDEO_MODEL", DEFAULT_MODEL)
-IMAGE_MODEL = os.getenv("IMAGE_TO_VIDEO_MODEL", DEFAULT_MODEL)
+VIDEO_MODEL = os.getenv(
+    "AGNES_VIDEO_MODEL",
+    "agnes-video-2.5-flash"
+)
 
-# Keep frame count modest for faster test generations.
-# Increase this only after confirming the provider works reliably.
-VIDEO_NUM_FRAMES = int(os.getenv("VIDEO_NUM_FRAMES", "49"))
-HF_TIMEOUT_SECONDS = int(os.getenv("HF_TIMEOUT_SECONDS", "240"))
+POLL_INTERVAL = int(os.getenv("AGNES_POLL_INTERVAL", "5"))
+POLL_TIMEOUT = int(os.getenv("AGNES_POLL_TIMEOUT", "840"))
+
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 
@@ -51,7 +55,8 @@ def root():
     return {
         "app": "NUH AI Video Studio",
         "status": "online",
-        "docs": "/docs",
+        "provider": "Agnes AI",
+        "docs": "/docs"
     }
 
 
@@ -60,39 +65,118 @@ def health():
     return {
         "ok": True,
         "app": "NUH AI Video Studio",
-        "provider_configured": bool(HF_TOKEN),
-        "provider": HF_PROVIDER,
-        "text_model": TEXT_MODEL,
-        "image_model": IMAGE_MODEL,
-        "num_frames": VIDEO_NUM_FRAMES,
-        "timeout_seconds": HF_TIMEOUT_SECONDS,
+        "provider": "Agnes AI",
+        "provider_configured": bool(AGNES_API_KEY),
+        "model": VIDEO_MODEL
     }
 
 
-def text_video(prompt: str) -> bytes:
-    client = InferenceClient(
-        provider=HF_PROVIDER,
-        api_key=HF_TOKEN,
-        timeout=HF_TIMEOUT_SECONDS,
-    )
-    return client.text_to_video(
-        prompt=prompt,
-        model=TEXT_MODEL,
-        num_frames=VIDEO_NUM_FRAMES,
-    )
+def auth_headers():
+    return {
+        "Authorization": f"Bearer {AGNES_API_KEY}",
+        "Content-Type": "application/json"
+    }
 
 
-def image_video(image_bytes: bytes, prompt: str) -> bytes:
-    client = InferenceClient(
-        provider=HF_PROVIDER,
-        api_key=HF_TOKEN,
-        timeout=HF_TIMEOUT_SECONDS,
+async def create_video(
+    client,
+    prompt,
+    mode,
+    duration,
+    aspect_ratio,
+    image_data=None
+):
+    payload = {
+        "model": VIDEO_MODEL,
+        "prompt": prompt,
+        "mode": "img2video" if mode == "image" else "text",
+        "seconds": str(duration),
+        "size": "720P",
+        "aspect_ratio": aspect_ratio,
+        "n": 1
+    }
+
+    if image_data:
+        payload["first_frame"] = image_data
+
+    response = await client.post(
+        f"{AGNES_BASE_URL}/v1/videos",
+        headers=auth_headers(),
+        json=payload
     )
-    return client.image_to_video(
-        image=image_bytes,
-        prompt=prompt,
-        model=IMAGE_MODEL,
-        num_frames=VIDEO_NUM_FRAMES,
+
+    if response.is_error:
+        logger.error("Agnes create error: %s", response.text[:1000])
+        raise HTTPException(
+            502,
+            f"Agnes AI request failed: {response.text[:400]}"
+        )
+
+    data = response.json()
+    video_id = data.get("video_id")
+
+    if not video_id:
+        logger.error("Missing video_id: %s", data)
+        raise HTTPException(
+            502,
+            "Agnes AI did not return a video_id."
+        )
+
+    return video_id
+
+
+async def wait_for_video(client, video_id):
+    deadline = time.monotonic() + POLL_TIMEOUT
+
+    while time.monotonic() < deadline:
+        response = await client.get(
+            f"{AGNES_BASE_URL}/agnesapi",
+            headers=auth_headers(),
+            params={
+                "video_id": video_id,
+                "model_name": VIDEO_MODEL
+            }
+        )
+
+        if response.is_error:
+            logger.error("Agnes polling error: %s", response.text[:500])
+            await asyncio.sleep(POLL_INTERVAL)
+            continue
+
+        data = response.json()
+
+        status = data.get("status", "").lower()
+        progress = data.get("progress", 0)
+
+        logger.info(
+            "Video status=%s progress=%s%%",
+            status,
+            progress
+        )
+
+        if status == "completed":
+            video_url = data.get("url")
+
+            if not video_url:
+                raise HTTPException(
+                    502,
+                    "Video completed but no download URL was returned."
+                )
+
+            return video_url
+
+        if status == "failed":
+            raise HTTPException(
+                502,
+                "Agnes video generation failed: "
+                + str(data.get("error") or "Unknown error")
+            )
+
+        await asyncio.sleep(POLL_INTERVAL)
+
+    raise HTTPException(
+        504,
+        "Video generation timed out. Please try again later."
     )
 
 
@@ -108,94 +192,109 @@ async def generate(
 
     if not prompt:
         raise HTTPException(400, "Please enter a video prompt.")
+
     if len(prompt) > 1200:
-        raise HTTPException(400, "Prompt is too long (maximum 1200 characters).")
+        raise HTTPException(400, "Prompt is too long.")
+
     if mode not in ("text", "image"):
         raise HTTPException(400, "Invalid generation mode.")
+
     if aspectRatio not in ("9:16", "16:9", "1:1"):
         raise HTTPException(400, "Invalid aspect ratio.")
+
     if duration not in ("5", "8", "10"):
         raise HTTPException(400, "Invalid duration.")
-    if not HF_TOKEN:
+
+    if not AGNES_API_KEY:
         raise HTTPException(
             503,
-            "Hugging Face token is not configured. Add HF_TOKEN in Render Environment Variables.",
+            "Agnes API key is missing. Add AGNES_API_KEY in Render."
         )
+
+    image_data = None
+
+    if mode == "image":
+        if image is None:
+            raise HTTPException(
+                400,
+                "Upload an image for Image to Video."
+            )
+
+        if not image.content_type or not image.content_type.startswith("image/"):
+            raise HTTPException(400, "Invalid image file.")
+
+        image_bytes = await image.read()
+
+        if not image_bytes:
+            raise HTTPException(400, "Uploaded image is empty.")
+
+        if len(image_bytes) > MAX_IMAGE_BYTES:
+            raise HTTPException(400, "Image must be 10 MB or smaller.")
+
+        encoded = base64.b64encode(image_bytes).decode("utf-8")
+        image_data = f"data:{image.content_type};base64,{encoded}"
 
     started = time.monotonic()
-    logger.info(
-        "Video request started: mode=%s duration_choice=%s aspect=%s model=%s",
-        mode,
-        duration,
-        aspectRatio,
-        IMAGE_MODEL if mode == "image" else TEXT_MODEL,
-    )
+
+    timeout = httpx.Timeout(60.0, connect=20.0)
 
     try:
-        if mode == "image":
-            if image is None:
-                raise HTTPException(400, "Upload an image for Image to Video.")
-            if not image.content_type or not image.content_type.startswith("image/"):
-                raise HTTPException(400, "The uploaded file must be an image.")
+        async with httpx.AsyncClient(timeout=timeout) as client:
 
-            image_bytes = await image.read()
-            if not image_bytes:
-                raise HTTPException(400, "The uploaded image is empty.")
-            if len(image_bytes) > MAX_IMAGE_BYTES:
-                raise HTTPException(400, "Image must be 10 MB or smaller.")
+            logger.info("Starting Agnes AI video generation")
 
-            video_bytes = await run_in_threadpool(image_video, image_bytes, prompt)
-        else:
-            video_bytes = await run_in_threadpool(text_video, prompt)
+            video_id = await create_video(
+                client,
+                prompt,
+                mode,
+                duration,
+                aspectRatio,
+                image_data
+            )
 
-        elapsed = round(time.monotonic() - started, 1)
-        logger.info("Video generation completed in %s seconds", elapsed)
+            logger.info("Agnes video ID: %s", video_id)
 
-        if not video_bytes:
-            raise HTTPException(502, "The AI provider returned an empty video.")
+            video_url = await wait_for_video(client, video_id)
 
-        return StreamingResponse(
-            BytesIO(video_bytes),
-            media_type="video/mp4",
-            headers={
-                "Content-Disposition": 'attachment; filename="nuh-ai-video.mp4"',
-                "X-Generation-Time-Seconds": str(elapsed),
-            },
-        )
+            video_response = await client.get(
+                video_url,
+                follow_redirects=True
+            )
+
+            video_response.raise_for_status()
+
+            video_bytes = video_response.content
+
+            if not video_bytes:
+                raise HTTPException(502, "Empty video received.")
+
+            elapsed = round(time.monotonic() - started, 1)
+
+            logger.info("Video completed in %s seconds", elapsed)
+
+            return StreamingResponse(
+                BytesIO(video_bytes),
+                media_type="video/mp4",
+                headers={
+                    "Content-Disposition":
+                        'attachment; filename="nuh-ai-video.mp4"',
+                    "X-Generation-Time-Seconds": str(elapsed)
+                }
+            )
 
     except HTTPException:
         raise
+
+    except httpx.TimeoutException:
+        logger.exception("Agnes API timeout")
+        raise HTTPException(
+            504,
+            "Agnes AI request timed out."
+        )
+
     except Exception as exc:
-        message = str(exc)
-        lower_message = message.lower()
-        logger.exception("Video generation failed after %.1f seconds", time.monotonic() - started)
-
-        if "401" in message or "403" in message:
-            detail = (
-                "Hugging Face rejected the token or provider permission. "
-                "Check HF_TOKEN and Inference Providers access."
-            )
-            status_code = 502
-        elif "402" in message or "payment" in lower_message or "credit" in lower_message:
-            detail = (
-                "The selected provider requires available credits or payment. "
-                "Check Hugging Face provider billing."
-            )
-            status_code = 502
-        elif "timeout" in lower_message or "timed out" in lower_message:
-            detail = (
-                "Video generation timed out. The provider may be busy or the model may be slow. "
-                "Try again later or check the Render logs."
-            )
-            status_code = 504
-        elif "503" in message or "not supported" in lower_message or "model" in lower_message:
-            detail = (
-                "The selected model/provider is unavailable or unsupported. "
-                "Check the model name and provider availability."
-            )
-            status_code = 503
-        else:
-            detail = "Video generation failed: " + message[:350]
-            status_code = 502
-
-        raise HTTPException(status_code, detail)
+        logger.exception("Video generation failed")
+        raise HTTPException(
+            502,
+            "Video generation failed: " + str(exc)[:300]
+        )
